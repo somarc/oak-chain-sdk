@@ -36,6 +36,21 @@ export type {
   DeleteProposal,
   DeleteProposalResponse,
   ProposalStatus,
+  BinaryUpload,
+
+  // Signed admission envelope
+  EnvelopeDomain,
+  OakWriteValue,
+  OakDeleteValue,
+  EnvelopeWriteProposal,
+  EnvelopeDeleteProposal,
+  AdmissionMode,
+  Settlement,
+
+  // Registration
+  RegisterClientRequest,
+  RegisterClientResponse,
+  MemberRegistrationResult,
   
   // Streaming
   SSEEventType,
@@ -63,6 +78,7 @@ export type {
 // =============================================================================
 
 export { OakChainClient, createClient } from './client';
+export type { PaymentHandler, SubmitOptions, AdmissionContext } from './client';
 
 // =============================================================================
 // SIGNING
@@ -78,12 +94,34 @@ export {
   signDeleteProposal,
   verifySignature,
   sha256Async,
+  // EIP-712 admission envelope
+  ENVELOPE_VERSION,
+  ENVELOPE_TYPES,
+  ZERO_BYTES32,
+  signEnvelopeWrite,
+  signEnvelopeDelete,
+  envelopeWriteValue,
+  envelopeDeleteValue,
+  envelopeDigest,
+  domainSeparator,
+  domainFields,
+  hashStruct,
+  toTypedDataV4,
+  parseEnvelopeDomain,
+  keccak256,
+  keccakText,
 } from './signing';
 
 export type {
   WriteProposalMessage,
   DeleteProposalMessage,
   Signer,
+  TypedDataSigner,
+  TypedDataField,
+  EnvelopePrimaryType,
+  EnvelopeWriteParams,
+  EnvelopeDeleteParams,
+  BinaryInput,
 } from './signing';
 
 // =============================================================================
