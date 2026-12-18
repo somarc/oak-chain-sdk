@@ -11,9 +11,13 @@ import type {
   WriteProposal,
   DeleteProposal,
   ProposalId,
-  PaymentTier,
   TransactionHash,
+  EnvelopeDomain,
 } from '../types';
+import type { TypedDataField } from './envelope';
+
+export * from './envelope';
+export { keccak256 } from './keccak';
 
 /**
  * Message to sign for write proposals
@@ -30,11 +34,19 @@ export interface DeleteProposalMessage {
 }
 
 /**
- * Signer interface (compatible with ethers.js Signer)
+ * Signer interface (compatible with ethers.js v6 Signer).
+ *
+ * `signMessage` signs legacy (EIP-191) proposals; `signTypedData` signs
+ * EIP-712 admission envelopes, which validators require in chain modes.
  */
 export interface Signer {
   getAddress(): Promise<string>;
   signMessage(message: string | Uint8Array): Promise<string>;
+  signTypedData?(
+    domain: EnvelopeDomain,
+    types: Record<string, TypedDataField[]>,
+    value: Record<string, unknown>
+  ): Promise<string>;
 }
 
 /**
@@ -84,7 +96,10 @@ export function formatSigningMessage(message: WriteProposalMessage | DeletePropo
 }
 
 /**
- * Sign a write proposal
+ * Sign a legacy write proposal (EIP-191 `personal_sign` over `message`).
+ *
+ * Validators admit this form only in mock with `admission.envelope=both`;
+ * prefer {@link signEnvelopeWrite}.
  */
 export async function signWriteProposal(
   signer: Signer,
@@ -92,14 +107,15 @@ export async function signWriteProposal(
     proposalId: ProposalId;
     message: string;
     contentType?: string;
-    paymentTier?: PaymentTier;
     ethereumTxHash: TransactionHash;
     organization?: string;
-    intentToken?: string;
-    ipfsCid?: string;
+    namespace?: string;
     clientId?: string;
   }
 ): Promise<WriteProposal> {
+  if (typeof params.message !== 'string' || params.message.length === 0) {
+    throw new Error('message is required and must be a non-empty string (validator: 400 message_required)');
+  }
   const wallet = await signer.getAddress() as WalletAddress;
   const signingMessage = createWriteProposalMessage({
     message: params.message,
@@ -113,19 +129,19 @@ export async function signWriteProposal(
     walletAddress: wallet,
     wallet,
     organization: params.organization,
+    namespace: params.namespace,
     message: params.message,
     contentType: params.contentType,
-    paymentTier: params.paymentTier,
     ethereumTxHash: params.ethereumTxHash,
     signature,
-    intentToken: params.intentToken,
-    ipfsCid: params.ipfsCid,
     clientId: params.clientId,
   };
 }
 
 /**
- * Sign a delete proposal
+ * Sign a legacy delete proposal (EIP-191 `personal_sign` over `contentPath`).
+ *
+ * Prefer {@link signEnvelopeDelete}.
  */
 export async function signDeleteProposal(
   signer: Signer,
@@ -133,7 +149,7 @@ export async function signDeleteProposal(
     proposalId: ProposalId;
     contentPath: string;
     ethereumTxHash: TransactionHash;
-    paymentTier?: PaymentTier;
+    namespace?: string;
     clientId?: string;
   }
 ): Promise<DeleteProposal> {
@@ -150,8 +166,8 @@ export async function signDeleteProposal(
     walletAddress: wallet,
     wallet,
     contentPath: params.contentPath,
+    namespace: params.namespace,
     ethereumTxHash: params.ethereumTxHash,
-    paymentTier: params.paymentTier,
     signature,
     clientId: params.clientId,
   };

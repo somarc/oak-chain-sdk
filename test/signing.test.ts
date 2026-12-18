@@ -30,13 +30,31 @@ describe('signing helpers', () => {
       proposalId,
       message: '{"hello":"oak"}',
       ethereumTxHash: TX_HASH,
-      paymentTier: 'standard',
     });
 
     expect(proposal.proposalId).toBe(proposalId);
     expect(proposal.walletAddress).toBe(WALLET);
-    expect(proposal.paymentTier).toBe('standard');
+    expect(proposal).not.toHaveProperty('paymentTier');
+    expect(proposal).not.toHaveProperty('ipfsCid');
+    expect(proposal).not.toHaveProperty('intentToken');
     expect(signedMessage).toBe('{"hello":"oak"}');
+  });
+
+  it('refuses a write without a message', async () => {
+    const signer = {
+      async getAddress() {
+        return WALLET;
+      },
+      async signMessage() {
+        return SIGNATURE;
+      },
+    };
+
+    await expect(signWriteProposal(signer, {
+      proposalId: generateProposalId(),
+      message: '',
+      ethereumTxHash: TX_HASH,
+    })).rejects.toThrow(/message is required/);
   });
 
   it('includes proposalId in signed delete proposals', async () => {
@@ -55,11 +73,9 @@ describe('signing helpers', () => {
       proposalId,
       contentPath: '/oak-chain/demo/delete-me',
       ethereumTxHash: TX_HASH,
-      paymentTier: 'standard',
     });
 
     expect(proposal.proposalId).toBe(proposalId);
-    expect(proposal.paymentTier).toBe('standard');
     expect(proposal.contentPath).toBe('/oak-chain/demo/delete-me');
   });
 });

@@ -1,6 +1,6 @@
 # @oak-chain/sdk
 
-Official SDK for Oak Chain - decentralized content repository built on Jackrabbit Oak with Ethereum payments and IPFS binary storage.
+Official SDK for Oak Chain - decentralized content repository built on Jackrabbit Oak with Ethereum payments and validator-hosted binary storage.
 
 ## Installation
 
@@ -14,7 +14,8 @@ pnpm add @oak-chain/sdk
 
 ### Peer Dependencies
 
-For signing and payment operations, you'll need ethers.js:
+For signing you need a signer such as an ethers.js v6 `Signer` (it provides
+`signTypedData` for envelopes and `signMessage` for the legacy form):
 
 ```bash
 npm install ethers
@@ -29,8 +30,13 @@ import { ethers } from 'ethers';
 // Create SDK instance
 const oak = new OakChain({
   network: 'sepolia', // or 'mainnet', 'localhost'
+  authToken: process.env.OAK_VALIDATOR_AUTH_TOKEN, // the validator token
   signer: wallet, // ethers.js Signer
 });
+
+// Register the wallet on every member you may write through, then write
+await oak.client.registerOnAllMembers();
+const write = await oak.client.writeContent({ message: 'hello, Oak Chain' });
 
 // Read content
 const response = await oak.client.readContent('/oak-chain/0x742d.../content/page');
@@ -45,9 +51,35 @@ oak.sse.onContentChange((event) => {
 oak.connect();
 ```
 
+## Breaking changes (unreleased)
+
+- **Removed request fields:** `ipfsCid`, `intentToken` and `paymentTier` are gone
+  from `WriteProposal`, `DeleteProposal`, `signWriteProposal` and
+  `signDeleteProposal`. Validators refuse `ipfsCid`/`intentToken` and ignore
+  `paymentTier`. Binaries go to the validator as the multipart `file` part
+  (`binary` on a write).
+- **`message` is required:** writes with an empty `message` are refused by the
+  SDK (`MESSAGE_REQUIRED`, or a thrown error from the signing helpers) before the
+  validator would answer `400 message_required`. It is sent and verified exactly
+  as given.
+- **Leader redirects are followed by the SDK** (`redirect: 'manual'`), so the
+  token and the body reach the leader when it is a configured member; fetch
+  would drop `Authorization` on a cross-origin redirect.
+- **`OakChainOptions.signer`** is typed as `Signer` (was `unknown`).
+- **`healthCheck()`** reads the validator's `"status":"UP"` (it compared with
+  `"ok"` and so always returned false).
+
 ## Features
 
-### Content Operations
+### Validator token
+
+Every validator route except `/health` and `/health/local` requires the
+validator token. Pass it as `authToken`; the client sends it as
+`Authorization: Bearer <token>` on every request. A member that is not the
+leader answers writes with `307` to the leader; the client follows that redirect
+itself and keeps the token only when the leader is the `endpoint` or one of the
+`members` (anywhere else it drops the header, as fetch does), so list every
+member.
 
 ```typescript
 import { createClient } from '@oak-chain/sdk';
@@ -55,7 +87,34 @@ import { createClient } from '@oak-chain/sdk';
 const client = createClient({
   endpoint: 'https://validators.oak-chain.io',
   network: 'mainnet',
+  authToken: process.env.OAK_VALIDATOR_AUTH_TOKEN,
+  members: ['https://validator-1.oak-chain.io', 'https://validator-2.oak-chain.io'],
+  signer: wallet,
 });
+```
+
+The SSE client (`OakChainSSE`) uses `EventSource`, which cannot send headers,
+so it does not carry the token; see [Real-Time Streaming](#real-time-streaming-sse).
+
+### Registration
+
+Writes and deletes are admitted only for a wallet registered
+(`POST /v1/register-client`) on the member that admits them. Registration is
+member-local and a write may be admitted by whichever member leads, so register
+on every member:
+
+```typescript
+// One member (default: the client's endpoint); walletAddress defaults to the signer
+await client.registerClient({ clientType: 'supply-chain' });
+
+// The endpoint plus every configured `members` entry (or pass your own list)
+const { ok, results } = await client.registerOnAllMembers();
+if (!ok) console.warn(results.filter((r) => !r.response.success));
+```
+
+### Content Operations
+
+```typescript
 
 // Read content (maps to /api/explore?path=...)
 const content = await client.readContent('/oak-chain/0x.../content/page');
@@ -72,37 +131,66 @@ const exists = await client.exists('/oak-chain/0x.../content/page');
 
 ### Write Operations
 
+`writeContent` and `deleteContent` sign and submit the way the validator admits
+them:
+
+- **Signed admission envelope (default).** When `GET /v1/blockchain/config`
+  publishes `envelopeDomain`, the write is signed as EIP-712 `OakWrite` typed
+  data (`signTypedData`), and a delete as `OakDelete`. The `proposalId` is the
+  EIP-712 digest, so it cannot be replayed under another id, binary or path.
+  Chain modes accept only envelopes.
+- **Legacy form.** Without `envelopeDomain` (a mock validator before genesis, or
+  an older validator) the SDK falls back to the EIP-191 `personal_sign` over
+  `message` (delete: `contentPath`) with a random `proposalId`. Mock validators
+  admit it unless `admission.envelope=required`. Force either form with
+  `{ admission: 'envelope' | 'legacy' }`.
+- **Settlement.** Under `settlement: "simulated"` (mock) no payment is made and
+  `ethereumTxHash` is the `proposalId`; a `pay` callback is never called. Under
+  `settlement: "chain"` the SDK calls `pay({ kind, proposalId, walletAddress })`
+  after signing (the payment is keyed to the proposalId) or uses
+  `options.ethereumTxHash`; without either it returns `PAYMENT_REQUIRED` and
+  submits nothing.
+
 ```typescript
-import { generateProposalId, signWriteProposal } from '@oak-chain/sdk';
-import { ethers } from 'ethers';
+const result = await client.writeContent(
+  {
+    message: JSON.stringify({ 'jcr:title': 'My Page' }), // required, sent verbatim
+    organization: 'MyOrg',
+    contentType: 'page',
+    // binary: bytes, mimeType: 'image/jpeg', filename: 'photo.jpg',
+  },
+  { pay: async ({ proposalId }) => payForProposal(proposalId) }, // chain settlement only
+);
 
-// 1. Generate a client-side proposalId (bytes32 hex)
-const proposalId = generateProposalId();
+// Track the lifecycle by proposalId (the envelope digest)
+const status = await client.getProposalStatus(result.proposalId!);
 
-// 2. Pay for write via smart contract (get txHash)
-// paymentTier is a payment class, not a public latency bucket
-const txHash = await payForWrite(wallet, proposalId, 'standard');
-
-// 3. Sign the write proposal
-const proposal = await signWriteProposal(wallet, {
-  proposalId,
-  message: JSON.stringify({
-    proposalId,
-    'jcr:primaryType': 'nt:unstructured',
-    'jcr:title': 'My Page',
-    'text': 'Hello, Oak Chain!',
-  }),
-  organization: 'MyOrg',
-  paymentTier: 'standard',
-  ethereumTxHash: txHash,
-});
-
-// 4. Submit to validators
-const result = await client.proposeWrite(proposal);
-
-// 5. Track proposal lifecycle
-const status = await client.getProposalStatus(proposalId);
+await client.deleteContent({ contentPath: '/oak-chain/.../content/page-...' });
 ```
+
+The config is read once per client; `getAdmissionContext(true)` re-reads it
+(for example after genesis).
+
+#### Lower-level signing
+
+```typescript
+import { parseEnvelopeDomain, signEnvelopeWrite, signEnvelopeDelete, toTypedDataV4 } from '@oak-chain/sdk';
+
+const config = await client.getBlockchainConfig();
+const domain = parseEnvelopeDomain(config.data); // {name, version, chainId (absent in mock), salt}
+
+const proposal = await signEnvelopeWrite(wallet, domain!, { message: 'hello', organization: 'acme' });
+// proposal.ethereumTxHash defaults to proposal.proposalId (simulated settlement);
+// for chain settlement pay for proposal.proposalId and set ethereumTxHash.
+await client.proposeWrite(proposal); // form fields, or multipart with `binary`
+```
+
+`signEnvelopeWrite`/`signEnvelopeDelete` take any signer with ethers v6's
+`signTypedData(domain, types, value)`. For wallets that take JSON typed data
+(MetaMask `eth_signTypedData_v4`, viem), `envelopeWriteValue` and
+`toTypedDataV4(domain, 'OakWrite', value)` build the payload, and
+`envelopeDigest` gives the proposalId. `signWriteProposal`/`signDeleteProposal`
+still build the legacy form.
 
 ### Real-Time Streaming (SSE)
 
@@ -131,7 +219,15 @@ sse.connect();
 sse.disconnect();
 ```
 
+`EventSource` cannot send an `Authorization` header, so against a validator
+that requires a token the stream works only where the browser holds a validator
+session (sign-in at `/login` on the same origin).
+
 ### IPFS Binary Storage
+
+The IPFS helpers talk to an IPFS node, not to validators: validators no longer
+accept `ipfsCid`. To store a binary in Oak Chain, pass `binary` to
+`writeContent` (or `signEnvelopeWrite`).
 
 ```typescript
 import { createIPFSClient, createBinaryReference } from '@oak-chain/sdk';
@@ -177,8 +273,13 @@ Main client for HTTP API operations.
 | `readContentTree(path, depth)` | Not supported (reserved for future) |
 | `listChildren(path, page, pageSize)` | Not supported (reserved for future) |
 | `exists(path)` | Check if path exists |
-| `proposeWrite(proposal)` | Submit write proposal |
-| `proposeDelete(proposal)` | Submit delete proposal (chain-backed go-live parity still in progress) |
+| `writeContent(params, options)` | Sign (envelope or legacy) and submit a write, settlement-aware |
+| `deleteContent(params, options)` | Sign (envelope or legacy) and submit a delete, settlement-aware |
+| `proposeWrite(proposal)` | Submit a signed write (envelope or legacy; multipart with `binary`) |
+| `proposeDelete(proposal)` | Submit a signed delete (envelope or legacy) |
+| `registerClient(params, endpoint?)` | Register a wallet on one member |
+| `registerOnAllMembers(params, endpoints?)` | Register a wallet on the endpoint and every member |
+| `getAdmissionContext(refresh?)` | Settlement mode and envelope domain (cached) |
 | `getProposalStatus(proposalId)` | Fetch proposal lifecycle status |
 | `getBlockchainConfig()` | Fetch validator blockchain/runtime config |
 | `getReleaseFlow()` | Fetch public release-flow description |
@@ -226,19 +327,21 @@ import type {
   ContentPath,
   ContentNode,
   WriteProposal,
-  PaymentTier,
+  EnvelopeWriteProposal,
+  EnvelopeDomain,
   SSEEvent,
   // ... and more
 } from '@oak-chain/sdk';
 ```
 
-## Payment Class Semantics
+## Payment and settlement
 
-`paymentTier` remains in the SDK as a compatibility field name, but Oak Chain
-now treats it as a payment class carried through pricing and policy surfaces.
-It is not the public explanation for release timing.
-
-Use these validator surfaces for runtime behavior:
+Requests no longer carry `paymentTier`. `getBlockchainConfig()` reports
+`settlement` (`simulated` or `chain`), `requiresMetaMask` and `envelopeDomain`;
+`writeContent`/`deleteContent` follow them (see [Write Operations](#write-operations)).
+The SDK never makes a payment itself; under chain settlement it calls your
+`pay` callback with the proposalId. Use these validator surfaces for runtime
+behavior:
 
 - `getBlockchainConfig()`
 - `getReleaseFlow()`

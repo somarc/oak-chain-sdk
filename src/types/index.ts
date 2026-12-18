@@ -4,6 +4,8 @@
  * Type definitions for the Oak Chain decentralized content repository.
  */
 
+import type { Signer } from '../signing';
+
 // =============================================================================
 // WALLET & IDENTITY
 // =============================================================================
@@ -155,7 +157,9 @@ export interface PaymentReceipt {
 // =============================================================================
 
 /**
- * Write proposal to Oak Chain
+ * Legacy write proposal (EIP-191 `personal_sign` over `message`, client-chosen
+ * proposalId). Admitted only by mock validators whose `admission.envelope` is
+ * `both`; prefer {@link EnvelopeWriteProposal}.
  */
 export interface WriteProposal {
   /** Client-supplied bytes32 proposal ID */
@@ -166,22 +170,33 @@ export interface WriteProposal {
   wallet?: WalletAddress;
   /** Organization/brand scope */
   organization?: string;
-  /** Content to write (JSON string or text) */
+  /** Target namespace (another wallet's address, for enterprise writers); omit for your own */
+  namespace?: string;
+  /** Content to write (required, non-empty; verified exactly as submitted) */
   message: string;
   /** Content type (default "page") */
   contentType?: string;
-  /** Payment transaction hash */
+  /** Payment transaction hash (the proposalId under simulated settlement) */
   ethereumTxHash: TransactionHash;
-  /** Payment tier */
-  paymentTier?: PaymentTier;
   /** Signature of the proposal */
   signature: Signature;
-  /** Optional upload intent token */
-  intentToken?: string;
-  /** Optional IPFS CID for client-side upload */
-  ipfsCid?: CID;
+  /** Optional binary, sent as the multipart `file` part */
+  binary?: BinaryUpload;
   /** Optional client identifier */
   clientId?: string;
+}
+
+/**
+ * A binary attached to a write. It travels to the validator as the multipart
+ * `file` part; the validator stores it (no client-side IPFS upload).
+ */
+export interface BinaryUpload {
+  /** The bytes */
+  data: Uint8Array;
+  /** MIME type (signed in an envelope write) */
+  mimeType: string;
+  /** File name for the multipart part */
+  filename?: string;
 }
 
 /**
@@ -206,12 +221,17 @@ export interface WriteProposalResponse {
   storagePath?: ContentPath;
   /** Content type */
   contentType?: string;
+  /** "envelope" when the validator derived the proposalId from the envelope */
+  proposalIdSource?: string;
+  /** Error code if rejected (e.g. message_required, signature_invalid) */
+  code?: string;
   /** Error message if rejected */
   error?: string;
 }
 
 /**
- * Delete proposal to Oak Chain
+ * Legacy delete proposal (EIP-191 `personal_sign` over `contentPath`).
+ * Prefer {@link EnvelopeDeleteProposal}.
  */
 export interface DeleteProposal {
   /** Client-supplied bytes32 proposal ID */
@@ -222,14 +242,151 @@ export interface DeleteProposal {
   wallet?: WalletAddress;
   /** Full path to delete */
   contentPath: ContentPath;
-  /** Payment transaction hash */
+  /** Target namespace (another wallet's address, for enterprise writers); omit for your own */
+  namespace?: string;
+  /** Payment transaction hash (the proposalId under simulated settlement) */
   ethereumTxHash: TransactionHash;
-  /** Payment class (policy metadata, not latency bucket) */
-  paymentTier?: PaymentTier;
   /** Signature of the proposal */
   signature: Signature;
   /** Optional client identifier */
   clientId?: string;
+}
+
+// =============================================================================
+// SIGNED ADMISSION ENVELOPE (EIP-712)
+// =============================================================================
+
+/**
+ * EIP-712 domain of a cluster, published as `envelopeDomain` by
+ * `GET /v1/blockchain/config`. Mock validators omit `chainId`.
+ */
+export interface EnvelopeDomain {
+  /** "Oak Chain" */
+  name: string;
+  /** "1" */
+  version: string;
+  /** Payment mode's chain id (absent in mock) */
+  chainId?: number;
+  /** The cluster's genesis integrityDigest (bytes32) */
+  salt: `0x${string}`;
+}
+
+/** The OakWrite typed-data value the wallet signs. */
+export interface OakWriteValue {
+  wallet: WalletAddress;
+  namespace: string;
+  organization: string;
+  contentType: string;
+  messageHash: `0x${string}`;
+  binarySha256: `0x${string}`;
+  binarySize: number;
+  mimeType: string;
+  createdAt: number;
+  deadline: number;
+  salt: `0x${string}`;
+}
+
+/** The OakDelete typed-data value the wallet signs. */
+export interface OakDeleteValue {
+  wallet: WalletAddress;
+  namespace: string;
+  contentPath: string;
+  deadline: number;
+  salt: `0x${string}`;
+}
+
+/**
+ * Write admitted with the signed EIP-712 envelope. Every field except
+ * `binary` is sent as a form field; `proposalId` is the envelope digest.
+ */
+export interface EnvelopeWriteProposal {
+  envelopeVersion: '1';
+  walletAddress: WalletAddress;
+  signature: Signature;
+  /** EIP-712 digest of the envelope */
+  proposalId: ProposalId;
+  /** Payment transaction hash (the proposalId under simulated settlement) */
+  ethereumTxHash: TransactionHash;
+  /** Client time in ms (decimal string) */
+  createdAt: string;
+  /** Admission deadline in seconds (decimal string) */
+  deadline: string;
+  salt: `0x${string}`;
+  message: string;
+  contentType: string;
+  organization: string;
+  /** "" for the signer's own namespace */
+  namespace: string;
+  /** "" without a binary */
+  mimeType: string;
+  /** Binary whose SHA-256 and size are signed; sent as the multipart `file` part */
+  binary?: BinaryUpload;
+}
+
+/**
+ * Delete admitted with the signed EIP-712 envelope.
+ */
+export interface EnvelopeDeleteProposal {
+  envelopeVersion: '1';
+  walletAddress: WalletAddress;
+  signature: Signature;
+  /** EIP-712 digest of the envelope */
+  proposalId: ProposalId;
+  /** Payment transaction hash (the proposalId under simulated settlement) */
+  ethereumTxHash: TransactionHash;
+  /** Admission deadline in seconds (decimal string) */
+  deadline: string;
+  salt: `0x${string}`;
+  contentPath: ContentPath;
+  /** "" for the signer's own namespace */
+  namespace: string;
+}
+
+/**
+ * How writes and deletes are admitted: `envelope` (EIP-712, required by chain
+ * modes), `legacy` (EIP-191, mock only) or `auto` (envelope whenever the
+ * validator publishes `envelopeDomain`).
+ */
+export type AdmissionMode = 'auto' | 'envelope' | 'legacy';
+
+// =============================================================================
+// CLIENT REGISTRATION
+// =============================================================================
+
+/**
+ * `POST /v1/register-client` request. Registration is member-local: register
+ * on every member you may write through.
+ */
+export interface RegisterClientRequest {
+  /** Wallet to register (defaults to the client's signer) */
+  walletAddress?: WalletAddress;
+  /** Client identifier (validator default: the wallet address) */
+  clientId?: string;
+  /** Client URL (validator default: wallet://<wallet>) */
+  clientUrl?: string;
+  /** "supply-chain" (default) or "enterprise" */
+  clientType?: 'supply-chain' | 'enterprise';
+}
+
+/**
+ * `POST /v1/register-client` response.
+ */
+export interface RegisterClientResponse {
+  success: boolean;
+  clientId: string;
+  walletAddress: WalletAddress;
+  clientType: string;
+  message?: string;
+}
+
+/**
+ * Result of registering on several members.
+ */
+export interface MemberRegistrationResult {
+  /** True when every member accepted the registration */
+  ok: boolean;
+  /** One entry per member, in the order given */
+  results: Array<{ endpoint: string; response: ApiResponse<RegisterClientResponse> }>;
 }
 
 /**
@@ -379,7 +536,7 @@ export interface ProposalStatus {
   /** Proposal kind */
   type?: 'WRITE' | 'DELETE';
   /** Lifecycle state */
-  state?: 'PENDING' | 'VERIFIED' | 'COMMITTED' | 'REJECTED';
+  state?: 'PENDING' | 'VERIFIED' | 'COMMITTED' | 'REJECTED' | 'FAILED' | 'TIMED_OUT';
   /** Optional message */
   message?: string;
   /** Allow additional fields */
@@ -387,9 +544,29 @@ export interface ProposalStatus {
 }
 
 /**
- * Validator blockchain/runtime config surface
+ * Whether a validator settles payments on a chain or simulates them (mock).
+ * Under `simulated` no payment is made and `ethereumTxHash` is the proposalId.
+ */
+export type Settlement = 'simulated' | 'chain';
+
+/**
+ * Validator blockchain/runtime config surface (`GET /v1/blockchain/config`)
  */
 export interface BlockchainRuntimeConfig {
+  /** Payment mode: mock, local, sepolia or mainnet */
+  mode?: string;
+  /** Network name */
+  network?: string;
+  /** Payment mode's chain id */
+  chainId?: number;
+  /** Payment contract address */
+  contractAddress?: string;
+  /** "simulated" (mock: no payment) or "chain" */
+  settlement?: Settlement;
+  /** Whether writes need a browser wallet (every mode except mock) */
+  requiresMetaMask?: boolean;
+  /** EIP-712 domain for signed admission envelopes (present once genesis exists) */
+  envelopeDomain?: EnvelopeDomain;
   /** Public scheduler model */
   schedulerModel?: string;
   /** Operator toggle for premium direct release */
@@ -464,8 +641,18 @@ export interface PaginatedResponse<T> {
  * Oak Chain SDK configuration
  */
 export interface OakChainConfig {
-  /** Validator endpoint URL */
+  /** Validator endpoint URL (the member used for reads and writes) */
   endpoint: string;
+  /**
+   * Further member URLs of the same cluster. Used by registerOnAllMembers();
+   * registration is member-local, so list every member you may write through.
+   */
+  members?: string[];
+  /**
+   * Validator token (`auth.token`), sent as `Authorization: Bearer <token>` on
+   * every request. Every route except /health and /health/local requires it.
+   */
+  authToken?: string;
   /** Network (mainnet, sepolia, localhost) */
   network: 'mainnet' | 'sepolia' | 'localhost';
   /** Smart contract address */
@@ -483,8 +670,8 @@ export interface OakChainConfig {
  * SDK initialization options
  */
 export interface OakChainOptions extends OakChainConfig {
-  /** Wallet for signing (ethers Signer or private key) */
-  signer?: unknown;
+  /** Wallet for signing (an ethers v6 Signer, or anything implementing {@link Signer}) */
+  signer?: Signer;
   /** IPFS gateway URL */
   ipfsGateway?: string;
 }
